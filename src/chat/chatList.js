@@ -387,6 +387,11 @@ async function getFastChatSearchRequestData(input, init) {
         return null;
     }
 
+    // Explicitly pass through ST 1.20+ global search or result-capped queries to native /api/chats/search.
+    if (body.all || body.max !== undefined) {
+        return null;
+    }
+
     const query = String(body.query ?? '');
     const avatarUrl = body.avatar_url;
     const groupId = body.group_id;

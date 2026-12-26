@@ -18,7 +18,7 @@ import { resolveRuntimeSillyTavernRelativePath, resolveSillyTavernImportSpecifie
 const execFileAsync = promisify(execFileCb);
 
 const featureConstants = {
-    CURRENT_VERSION: '1.2.0',
+    CURRENT_VERSION: '1.2.1',
     LOG_PREFIX: '[test]',
     BAIBAOKU_EXTENSIONS_URL: '/api/plugins/baibaoku/v1/extensions',
     BAIBAOKU_SAVE_GENERATE_URL: '/api/plugins/baibaoku/v1/chats/save-generate',
@@ -1096,7 +1096,7 @@ test('FX3-1: manifest.json entry (dist/index.js + dist/index.css) resolves all s
     const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 
     // 1. Unit-verify runtime URL relative resolver and @sillytavern/* mapper
-    assert.equal(resolveRuntimeSillyTavernRelativePath('dist/index.js?ver=1.2.0'), '../../../../..');
+    assert.equal(resolveRuntimeSillyTavernRelativePath('dist/index.js?ver=1.2.1'), '../../../../..');
     assert.equal(resolveRuntimeSillyTavernRelativePath('dist/index.js'), '../../../../..');
     assert.equal(resolveRuntimeSillyTavernRelativePath('index.js?ver=1.0.0'), '../../../..');
     assert.equal(resolveRuntimeSillyTavernRelativePath('dist\\nested\\entry.js#frag'), '../../../../../..');
@@ -1261,7 +1261,11 @@ test('FX3-1: manifest.json entry (dist/index.js + dist/index.css) resolves all s
                 copyFile(path.join(repoRoot, 'package.json'), path.join(workDir, 'package.json')),
                 copyFile(path.join(repoRoot, 'manifest.json'), path.join(workDir, 'manifest.json')),
                 cp(path.join(repoRoot, 'src'), path.join(workDir, 'src'), { recursive: true }),
-                symlink(path.join(repoRoot, 'node_modules'), path.join(workDir, 'node_modules'), 'dir'),
+                symlink(
+                    path.join(repoRoot, 'node_modules'),
+                    path.join(workDir, 'node_modules'),
+                    process.platform === 'win32' ? 'junction' : 'dir',
+                ),
             ]);
             await execFileAsync(
                 process.execPath,
@@ -1299,7 +1303,7 @@ test('FX3-1: manifest.json entry (dist/index.js + dist/index.css) resolves all s
             }
         }
     } finally {
-        await rm(tmpBase, { recursive: true, force: true });
+        await rm(tmpBase, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
     }
 });
 
@@ -1734,6 +1738,22 @@ test('WP-4 retired dead modules, True Feature Off fetch-hook splicing, gzip 400/
         chatSettings.fastChatListEnabled = true;
         chatListMod.applyFastChatListFetchOptimization();
         assert.notEqual(chatCtx.fetch, baseFetch, 'Enabled fastChatListEnabled wraps fetch');
+        assert.equal(
+            await chatListMod.getFastChatSearchRequestData('/api/chats/search', {
+                method: 'POST',
+                body: JSON.stringify({ query: '', avatar_url: 'Alice.png', all: true }),
+            }),
+            null,
+            'R6: all:true search must pass through to native /api/chats/search',
+        );
+        assert.equal(
+            await chatListMod.getFastChatSearchRequestData('/api/chats/search', {
+                method: 'POST',
+                body: JSON.stringify({ query: '', avatar_url: 'Alice.png', max: 20 }),
+            }),
+            null,
+            'R6: max-capped search must pass through to native /api/chats/search',
+        );
         chatSettings.fastChatListEnabled = false;
         chatListMod.applyFastChatListFetchOptimization();
         assert.equal(chatCtx.fetch, baseFetch, 'Disabling fastChatListEnabled restores fetch');

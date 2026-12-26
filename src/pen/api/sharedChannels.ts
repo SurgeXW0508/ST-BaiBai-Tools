@@ -39,6 +39,15 @@ interface STContext {
   extensionSettings?: Record<string, unknown>;
   saveSettingsDebounced?: () => void;
   getRequestHeaders?: () => Record<string, string>;
+  getExtensionManifest?: (name: string) => { version?: unknown } | null;
+  eventSource?: {
+    on?: (event: unknown, handler: (...args: unknown[]) => void) => void;
+    off?: (event: unknown, handler: (...args: unknown[]) => void) => void;
+  };
+  eventTypes?: {
+    EXTENSION_SETTINGS_LOADED?: unknown;
+    APP_READY?: unknown;
+  };
 }
 
 interface BookApi {
@@ -57,9 +66,12 @@ const SHARED_CHANNELS_KEY = 'baibai_api_channels';
 const LEGACY_BOOK_SETTINGS_KEY = 'baibai_book';
 const LEGACY_IMAGE_SETTINGS_KEY = 'baibai_image';
 const SHARED_CHANNELS_EVENT = 'st-baibai-api-channels:changed';
+const BOOK_READY_EVENT = 'st-baibai-book:ready';
 const SHARED_CHANNELS_SCHEMA_VERSION = 1;
 const MIN_SHARED_BOOK_VERSION = '1.1.3';
 const BOOK_FOLDER = 'ST-BaiBai-Book';
+const BOOK_EXTENSION_NAME = `third-party/${BOOK_FOLDER}`;
+const BOOK_EXTENSION_PATTERN = /^third-party\/st-baibai-book$/i;
 
 export const channels = reactive<ApiChannel[]>([]);
 export const sharingState = reactive({
@@ -78,6 +90,8 @@ let listenerBound = false;
 let initialized = false;
 let initRunId = 0;
 let channelSequence = 0;
+let unbindSharedListeners: (() => void) | null = null;
+let cancelPendingBookWait: (() => void) | null = null;
 
 function getContext(): STContext | null {
   try {
@@ -235,12 +249,12 @@ function persistSharedChannels(dispatch = true): void {
 /**
  * 消费者建仓协议（与柏宝绘 ST-BaiBai-Image 对齐）：
  * 1. 当共享仓不存在时，合并读取 `baibai_book` 与 `baibai_image` 的存量渠道作为种子；
- *    若种子为空，绝不写入空的 `baibai_api_channels` 占位，防止把后启动的柏宝绘/柏宝书同步成空；
+ *    若种子为空或 `allowCreateStore === false`（已安装兼容柏宝书时避免抢写），绝不写入空的 `baibai_api_channels` 占位；
  * 2. 若共享仓处于 `{ revision <= 1, channels: [] }` 的空占位状态（用户新增再删除至少使 revision >= 2），
  *    且 `baibai_book` / `baibai_image` 存有非空旧渠道，自动播种自愈并递增 revision；
  * 3. 若存量共享仓含非法的控制字段 `excludeParams`，在归一化后自动写回清洗后的配置。
  */
-function hydrateSharedChannels(): void {
+function hydrateSharedChannels(allowCreateStore = true): void {
   const rawShared = getContext()?.extensionSettings?.[SHARED_CHANNELS_KEY];
   const stored = readStore(rawShared);
   if (stored) {
@@ -265,20 +279,71 @@ function hydrateSharedChannels(): void {
   const seed = legacySeedChannels();
   replaceChannels(seed);
   channelsFingerprint = fingerprint(channels);
-  if (seed.length > 0) {
+  if (allowCreateStore && seed.length > 0) {
     persistSharedChannels(false);
   }
 }
 
-function handleSharedChannelsEvent(): void {
-  if (sharingState.mode === 'legacy-readonly') return;
-  const stored = readSharedChannels();
-  if (!stored) return;
-  revision = Math.max(revision, stored.revision);
-  const nextFingerprint = fingerprint(stored.channels);
-  if (nextFingerprint === channelsFingerprint) return;
-  channelsFingerprint = nextFingerprint;
-  replaceChannels(stored.channels);
+function isCompatibleBookApi(bookApi: BookApi | null): boolean {
+  return (
+    !!bookApi &&
+    !versionLessThan(bookApi.pluginVersion ?? '0.0.0', MIN_SHARED_BOOK_VERSION) &&
+    bookApi.capabilities?.sharedApiChannels === true
+  );
+}
+
+function isBookDisabled(ctx: STContext | null, installedName?: string): boolean {
+  const disabled = ctx?.extensionSettings?.disabledExtensions;
+  if (!Array.isArray(disabled)) return false;
+  const targets = new Set([BOOK_EXTENSION_NAME.toLowerCase(), BOOK_FOLDER.toLowerCase()]);
+  if (installedName) targets.add(installedName.toLowerCase());
+  return disabled.some(
+    item => typeof item === 'string' && targets.has(item.toLowerCase()),
+  );
+}
+
+function bookManifestVersion(ctx: STContext | null, installedName?: string): string {
+  try {
+    const manifest =
+      (installedName ? ctx?.getExtensionManifest?.(installedName) : null) ??
+      ctx?.getExtensionManifest?.(BOOK_EXTENSION_NAME) ??
+      ctx?.getExtensionManifest?.(BOOK_FOLDER);
+    return typeof manifest?.version === 'string' ? manifest.version.trim() : '';
+  } catch {
+    return '';
+  }
+}
+
+async function fetchBookManifestVersion(ctx: STContext | null, installedName?: string): Promise<string> {
+  const fromContext = bookManifestVersion(ctx, installedName);
+  if (fromContext) return fromContext;
+  const extName = installedName || BOOK_EXTENSION_NAME;
+  try {
+    const response = await fetch(`/scripts/extensions/${extName}/manifest.json`, {
+      method: 'GET',
+      headers: ctx?.getRequestHeaders?.() ?? {},
+      cache: 'no-store',
+    });
+    if (!response.ok) return '';
+    const data = (await response.json()) as { version?: unknown };
+    return typeof data?.version === 'string' ? data.version.trim() : '';
+  } catch {
+    return '';
+  }
+}
+
+function upgradeToCompatibleBook(bookApi: BookApi): boolean {
+  if (!isCompatibleBookApi(bookApi)) return false;
+  sharingState.bookInstalled = true;
+  sharingState.bookVersion = bookApi.pluginVersion ?? sharingState.bookVersion;
+  const wasLegacy = sharingState.mode === 'legacy-readonly';
+  sharingState.mode = 'shared';
+  if (wasLegacy) {
+    bookUpdatePromptOpen.value = false;
+  }
+  hydrateSharedChannels(false);
+  sharingState.ready = true;
+  return true;
 }
 
 function bindSharedListener(): void {
@@ -286,15 +351,48 @@ function bindSharedListener(): void {
     return;
   }
   listenerBound = true;
-  window.addEventListener(SHARED_CHANNELS_EVENT, handleSharedChannelsEvent);
+  const onChannelsChanged = () => {
+    // 柏宝书或柏宝绘已广播共享渠道变更，说明对端支持共享协议；若仍停在 legacy-readonly 则立即恢复。
+    if (sharingState.mode === 'legacy-readonly') {
+      const bookApi = currentBookApi();
+      if (bookApi && upgradeToCompatibleBook(bookApi)) return;
+      if (readSharedChannels()) {
+        sharingState.mode = sharingState.bookInstalled ? 'shared' : 'standalone';
+        bookUpdatePromptOpen.value = false;
+        hydrateSharedChannels(false);
+        return;
+      }
+      return;
+    }
+    const stored = readSharedChannels();
+    if (!stored) return;
+    revision = Math.max(revision, stored.revision);
+    const nextFingerprint = fingerprint(stored.channels);
+    if (nextFingerprint === channelsFingerprint) return;
+    channelsFingerprint = nextFingerprint;
+    replaceChannels(stored.channels);
+  };
+  const onBookReady = () => {
+    const bookApi = currentBookApi();
+    if (bookApi) upgradeToCompatibleBook(bookApi);
+  };
+  window.addEventListener(SHARED_CHANNELS_EVENT, onChannelsChanged);
+  window.addEventListener(BOOK_READY_EVENT, onBookReady);
+  unbindSharedListeners = () => {
+    window.removeEventListener(SHARED_CHANNELS_EVENT, onChannelsChanged);
+    window.removeEventListener(BOOK_READY_EVENT, onBookReady);
+  };
 }
 
 export function teardownSharedChannels(): void {
   initRunId += 1;
   clearPendingWait();
-  if (listenerBound && typeof window !== 'undefined' && typeof window.removeEventListener === 'function') {
-    window.removeEventListener(SHARED_CHANNELS_EVENT, handleSharedChannelsEvent);
-  }
+  const cancelBookWait = cancelPendingBookWait;
+  cancelPendingBookWait = null;
+  cancelBookWait?.();
+  const unbind = unbindSharedListeners;
+  unbindSharedListeners = null;
+  unbind?.();
   listenerBound = false;
 }
 
@@ -334,17 +432,94 @@ function currentBookApi(): BookApi | null {
   ).STBaiBaiBook ?? null;
 }
 
-async function waitForBookApi(runId = initRunId): Promise<BookApi | null> {
-  for (let attempt = 0; attempt < 20; attempt += 1) {
-    if (runId !== initRunId) return null;
-    const api = currentBookApi();
-    if (api) return api;
-    if (!(await sleepAbortable(250, runId))) return null;
-  }
-  return null;
+function waitForBookApi(ctx: STContext | null, runId = initRunId): Promise<BookApi | null> {
+  if (runId !== initRunId) return Promise.resolve(null);
+  const existing = currentBookApi();
+  if (existing) return Promise.resolve(existing);
+
+  return new Promise(resolve => {
+    let settled = false;
+    let attempts = 0;
+    let extensionLoadCompleted = false;
+    let postLoadAttempts = 0;
+    let pollTimer: number | null = null;
+    const eventSource = ctx?.eventSource;
+    const extensionLoadedEvent = ctx?.eventTypes?.EXTENSION_SETTINGS_LOADED;
+    const appReadyEvent = ctx?.eventTypes?.APP_READY;
+
+    const finish = (api: BookApi | null) => {
+      if (settled) return;
+      settled = true;
+      if (cancelPendingBookWait === cancel) {
+        cancelPendingBookWait = null;
+      }
+      if (pollTimer !== null) window.clearTimeout(pollTimer);
+      window.removeEventListener(BOOK_READY_EVENT, onBookReady);
+      if (extensionLoadedEvent !== undefined) eventSource?.off?.(extensionLoadedEvent, onExtensionsLoaded);
+      if (appReadyEvent !== undefined) eventSource?.off?.(appReadyEvent, onExtensionsLoaded);
+      resolve(api);
+    };
+
+    const cancel = () => finish(null);
+    cancelPendingBookWait?.();
+    cancelPendingBookWait = cancel;
+
+    const onBookReady = () => {
+      if (runId !== initRunId) {
+        finish(null);
+        return;
+      }
+      const api = currentBookApi();
+      if (api) finish(api);
+    };
+
+    const onExtensionsLoaded = () => {
+      if (runId !== initRunId) {
+        finish(null);
+        return;
+      }
+      extensionLoadCompleted = true;
+      const api = currentBookApi();
+      if (api) finish(api);
+    };
+
+    window.addEventListener(BOOK_READY_EVENT, onBookReady);
+    if (extensionLoadedEvent !== undefined) eventSource?.on?.(extensionLoadedEvent, onExtensionsLoaded);
+    if (appReadyEvent !== undefined) eventSource?.on?.(appReadyEvent, onExtensionsLoaded);
+
+    // 柏宝箱 loading_order 为 -1000，比柏宝书（100）早得多：
+    // 等 ST 串行激活全部扩展并触发 EXTENSION_SETTINGS_LOADED / APP_READY 后，
+    // 再给柏宝书绑定就绪的短缓冲（约 2 秒）；总上限 20 秒兜底（如事件已早于注册触发）。
+    const poll = () => {
+      if (settled) return;
+      if (runId !== initRunId) {
+        finish(null);
+        return;
+      }
+      const api = currentBookApi();
+      if (api) {
+        finish(api);
+        return;
+      }
+      attempts += 1;
+      if (extensionLoadCompleted) {
+        postLoadAttempts += 1;
+        if (postLoadAttempts >= 8) {
+          finish(null);
+          return;
+        }
+      } else if (attempts >= 80) {
+        finish(null);
+        return;
+      }
+      pollTimer = window.setTimeout(poll, 250);
+    };
+
+    pollTimer = window.setTimeout(poll, 250);
+  });
 }
 
-async function discoverBook(): Promise<{ folder: string; type: string } | null> {
+async function discoverBook(): Promise<{ name: string; folder: string; type: string } | null> {
   const ctx = getContext();
   try {
     const response = await fetch('/api/extensions/discover', {
@@ -355,9 +530,10 @@ async function discoverBook(): Promise<{ folder: string; type: string } | null> 
     if (!response.ok) return null;
     const list = (await response.json()) as ExtensionInfo[];
     if (!Array.isArray(list)) return null;
-    const target = `third-party/${BOOK_FOLDER}`;
-    const match = list.find(extension => extension?.name === target);
-    return match ? { folder: BOOK_FOLDER, type: match.type ?? 'local' } : null;
+    const match = list.find(extension => typeof extension?.name === 'string' && BOOK_EXTENSION_PATTERN.test(extension.name));
+    if (!match?.name) return null;
+    const folder = match.name.replace(/^third-party\//i, '') || BOOK_FOLDER;
+    return { name: match.name, folder, type: match.type ?? 'local' };
   } catch {
     return null;
   }
@@ -417,31 +593,62 @@ export async function performBookUpdate(): Promise<void> {
 export async function initializeSharedChannels(): Promise<void> {
   if (initialized) {
     bindSharedListener();
+    recheckBookCompatibility();
     if (sharingState.mode !== 'legacy-readonly' && getContext()?.extensionSettings) {
-      hydrateSharedChannels();
+      hydrateSharedChannels(!sharingState.bookInstalled);
     }
     return;
   }
 
   const runId = ++initRunId;
-  await waitForContext();
+  const ctx = await waitForContext(runId);
   if (runId !== initRunId) return;
 
   bindSharedListener();
 
+  // 先把已有渠道立刻加载进界面，避免等待柏宝书激活期间下拉/渠道列表空白。
+  const initialShared = readSharedChannels();
+  if (initialShared) {
+    revision = Math.max(revision, initialShared.revision);
+    channelsFingerprint = fingerprint(initialShared.channels);
+    replaceChannels(initialShared.channels);
+  } else {
+    const initialLegacy = legacySeedChannels();
+    if (initialLegacy.length) {
+      channelsFingerprint = fingerprint(initialLegacy);
+      replaceChannels(initialLegacy);
+    }
+  }
+
   const installed = await discoverBook();
   if (runId !== initRunId) return;
-  const bookApi = currentBookApi() ?? (installed ? await waitForBookApi() : null);
+
+  const bookDisabled = isBookDisabled(ctx, installed?.name);
+  const activeInstalled = !!installed && !bookDisabled;
+  const manifestVersion = activeInstalled ? await fetchBookManifestVersion(ctx, installed?.name) : '';
   if (runId !== initRunId) return;
 
-  initialized = true;
-  sharingState.bookInstalled = !!installed || !!bookApi;
-  sharingState.bookVersion = bookApi?.pluginVersion ?? '';
+  const manifestCompatible =
+    !!manifestVersion && !versionLessThan(manifestVersion, MIN_SHARED_BOOK_VERSION);
 
-  const compatibleBook =
-    !!bookApi &&
-    !versionLessThan(bookApi.pluginVersion ?? '0.0.0', MIN_SHARED_BOOK_VERSION) &&
-    bookApi.capabilities?.sharedApiChannels === true;
+  let bookApi = currentBookApi();
+  // 仅当柏宝书已启用、且 manifest 既未表明兼容（>= 1.1.3）也未表明明确过旧（< 1.1.3）时，
+  // 才阻塞等待 STBaiBaiBook 挂载：
+  // - 新版（>= 1.1.3）：manifest 已确认支持共享渠道协议，不因 loading_order 早于柏宝书而超时误判；
+  // - 旧版（< 1.1.3）：旧版柏宝书原本就不会暴露 sharedApiChannels，无需白等 20 秒；
+  // - manifest 缺失/无版本号：等 ST 激活完所有扩展 + 监听 st-baibai-book:ready 事件。
+  const manifestDefinitelyLegacy =
+    !!manifestVersion && versionLessThan(manifestVersion, MIN_SHARED_BOOK_VERSION);
+  if (!bookApi && activeInstalled && !manifestCompatible && !manifestDefinitelyLegacy) {
+    bookApi = await waitForBookApi(ctx, runId);
+    if (runId !== initRunId) return;
+  }
+
+  initialized = true;
+  sharingState.bookInstalled = activeInstalled || !!bookApi;
+  sharingState.bookVersion = bookApi?.pluginVersion || manifestVersion;
+
+  const compatibleBook = isCompatibleBookApi(bookApi) || manifestCompatible;
 
   if (sharingState.bookInstalled && !compatibleBook) {
     sharingState.mode = 'legacy-readonly';
@@ -451,17 +658,39 @@ export async function initializeSharedChannels(): Promise<void> {
     if (markPromptShown(sharingState.bookVersion)) requestBookUpdate();
   } else {
     sharingState.mode = compatibleBook ? 'shared' : 'standalone';
-    hydrateSharedChannels();
+    hydrateSharedChannels(!sharingState.bookInstalled);
   }
 
   sharingState.ready = true;
 }
 
-export function resetSharedChannelsStateForTests(): void {
+export function recheckBookCompatibility(): void {
+  if (sharingState.mode !== 'legacy-readonly') return;
+  const bookApi = currentBookApi();
+  if (bookApi && upgradeToCompatibleBook(bookApi)) return;
+  const ctx = getContext();
+  const manifestVersion = !isBookDisabled(ctx) ? bookManifestVersion(ctx) : '';
+  if (manifestVersion && !versionLessThan(manifestVersion, MIN_SHARED_BOOK_VERSION)) {
+    sharingState.bookVersion = manifestVersion;
+    sharingState.mode = 'shared';
+    bookUpdatePromptOpen.value = false;
+    hydrateSharedChannels(false);
+    sharingState.ready = true;
+  }
+}
+
+export function canEditChannels(): boolean {
+  recheckBookCompatibility();
+  return sharingState.ready && sharingState.mode !== 'legacy-readonly';
+}
+
+/** 仅供单元测试重置模块级状态，避免跨用例串扰。 */
+export function resetSharedChannelsForTest(): void {
   teardownSharedChannels();
   initialized = false;
   revision = 0;
   channelsFingerprint = '';
+  channelSequence = 0;
   channels.splice(0, channels.length);
   sharingState.ready = false;
   sharingState.mode = 'standalone';
@@ -472,9 +701,7 @@ export function resetSharedChannelsStateForTests(): void {
   bookUpdatePromptOpen.value = false;
 }
 
-export function canEditChannels(): boolean {
-  return sharingState.ready && sharingState.mode !== 'legacy-readonly';
-}
+export const resetSharedChannelsStateForTests = resetSharedChannelsForTest;
 
 export function newChannel(): ApiChannel {
   return {
@@ -504,7 +731,7 @@ export function saveSharedChannel(channel: ApiChannel): void {
 
 export function removeSharedChannel(id: string): void {
   if (!canEditChannels()) return;
-  const index = channels.findIndex(channel => channel.id === id);
+  const index = channels.findIndex(item => item.id === id);
   if (index >= 0) {
     channels.splice(index, 1);
     persistSharedChannels(true);
