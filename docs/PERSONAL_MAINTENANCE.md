@@ -13,11 +13,11 @@
 | Docker 挂载 | 宿主机 Compose 项目下 `./extensions` → 容器 `/home/node/app/public/scripts/extensions/third-party` |
 | Git origin | `https://github.com/SurgeXW0508/ST-BaiBai-Tools.git` |
 | NAS 当前分支 | `personal/stable` |
-| 当前发布配对 Runtime/`dist` 基线 | `1e8d5a818e19c7deafee42808aa39033c25170a1`（`1.2.0`，配对 `v1.19.0-personal.2`；上一版 `personal.1` 快照为 `2f6a9c54d2c906b4a0e44d20c12d0712552e393d`） |
+| 当前发布配对 Runtime/`dist` 基线 | `a541a46ec3c8f344aaee552036581bf4fc1e06d4`（`1.2.1`，配对 `v1.20.1-personal.1`；上一版 `1.2.0` Runtime 为 `1e8d5a818e19c7deafee42808aa39033c25170a1`） |
 | NAS 当前 tracking | `origin/personal/stable` |
 | 核验时工作区要求 | clean |
 
-`personal/stable` 当前已合入经审查的 `1.2.0` 个人策略与 `dist` 构建产物（Runtime/`dist` 基线 `1e8d5a818e19c7deafee42808aa39033c25170a1`），所有历史临时候选分支均已在快进合入后清理。日常维护应实时 `git fetch` 并读取远端 HEAD 与提交差异，不要把本文中的历史快照 SHA 当作当前远端分支头。
+`personal/stable` 当前已合入经审查的 `1.2.1` 个人策略与 `dist` 构建产物（Runtime/`dist` 基线 `a541a46ec3c8f344aaee552036581bf4fc1e06d4`），所有历史临时候选分支均已在快进合入后清理。日常维护应实时 `git fetch` 并读取远端 HEAD 与提交差异，不要把本文中的历史快照 SHA 当作当前远端分支头。
 
 柏宝箱代码通过 Docker bind mount 从宿主机加载。更新这个 Git 目录不需要重新构建或拉取 SillyTavern Docker 镜像，也通常不需要重启 Server；更新完成后需要浏览器完整刷新，使新构建产物被加载。
 
