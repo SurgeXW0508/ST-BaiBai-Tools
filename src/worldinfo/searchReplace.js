@@ -316,7 +316,10 @@ async function applyWorldInfoSearchReplace(query) {
     }
 
     if (replacementCount > 0) {
-        await saveWorldInfo(query.worldName, data, true);
+        const saved = await saveWorldInfo(query.worldName, data, true);
+        if (saved === false) {
+            throw new Error('保存世界书失败，替换未生效，请重试。');
+        }
     }
 
     return { matchedEntries, replacementCount, updatedEntries };
